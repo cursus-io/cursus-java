@@ -16,6 +16,7 @@ public class TransactionalProducer implements AutoCloseable {
   private final String authToken;
   private String producerId = "";
   private long epoch;
+  private boolean needsReinitialization;
   private final Map<String, Long> sequenceByTopic = new HashMap<>();
 
   public TransactionalProducer(String transactionalId, List<String> brokers) {
@@ -101,12 +102,17 @@ public class TransactionalProducer implements AutoCloseable {
     ProtocolDecoder.ProducerSession session = ProtocolDecoder.decodeProducerSession(response);
     this.producerId = session.producerId();
     this.epoch = session.epoch();
+    this.needsReinitialization = false;
     this.sequenceByTopic.clear();
     return session;
   }
 
   public void beginTransaction() {
-    ensureSession();
+    if (needsReinitialization) {
+      initProducerId();
+    } else {
+      ensureSession();
+    }
     client.sendTransaction(
         transactionalId, CommandBuilder.beginTxn(transactionalId, producerId, epoch));
   }
@@ -210,6 +216,7 @@ public class TransactionalProducer implements AutoCloseable {
     ensureSession();
     client.sendTransaction(
         transactionalId, CommandBuilder.endTxn(transactionalId, producerId, epoch, commit));
+    needsReinitialization = true;
   }
 
   private void ensureSession() {

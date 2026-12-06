@@ -2,6 +2,7 @@ package io.cursus.client.saga;
 
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import io.cursus.client.exception.CursusConnectionException;
 import io.cursus.client.transaction.TransactionalProducer;
 import java.nio.ByteBuffer;
 import java.nio.charset.StandardCharsets;
@@ -168,7 +169,7 @@ public final class BrokerSagaTransaction {
    */
   public void apply(Input input, Transition transition) {
     TransactionalProducer producer = producers.create(transactionId(input, "apply"));
-    boolean committed = false;
+    boolean commitStarted = false;
     try {
       producer.beginTransaction();
       String key = streamKey(input.sagaId(), input.runId());
@@ -181,10 +182,10 @@ public final class BrokerSagaTransaction {
           1,
           "");
       for (CommandEnvelope command : transition.commands()) {
-        producer.publish(config.topics().commands(), -1, command.toJson(), command.commandId());
+        producer.publish(config.topics().commands(), -1, command.toJson(), key);
       }
       for (SagaHistoryEvent event : transition.history()) {
-        producer.publish(config.topics().history(), -1, event.toJson(), event.getHistoryEventId());
+        producer.publish(config.topics().history(), -1, event.toJson(), key);
       }
       producer.sendOffsetsToTransaction(
           input.sourceTopic(),
@@ -192,10 +193,10 @@ public final class BrokerSagaTransaction {
           input.member(),
           input.generation(),
           Map.of(input.sourcePartition(), input.sourceOffset() + 1));
-      producer.commitTransaction();
-      committed = true;
+      commitStarted = true;
+      commitWithRetry(producer);
     } finally {
-      if (!committed) {
+      if (!commitStarted) {
         try {
           producer.abortTransaction();
         } catch (RuntimeException ignored) {
@@ -212,7 +213,7 @@ public final class BrokerSagaTransaction {
    */
   public void acknowledgeDuplicate(Input input) {
     TransactionalProducer producer = producers.create(transactionId(input, "duplicate"));
-    boolean committed = false;
+    boolean commitStarted = false;
     try {
       producer.beginTransaction();
       producer.sendOffsetsToTransaction(
@@ -221,10 +222,10 @@ public final class BrokerSagaTransaction {
           input.member(),
           input.generation(),
           Map.of(input.sourcePartition(), input.sourceOffset() + 1));
-      producer.commitTransaction();
-      committed = true;
+      commitStarted = true;
+      commitWithRetry(producer);
     } finally {
-      if (!committed) {
+      if (!commitStarted) {
         try {
           producer.abortTransaction();
         } catch (RuntimeException ignored) {
@@ -241,30 +242,39 @@ public final class BrokerSagaTransaction {
    */
   public void recordFailure(Input input, Transition transition) {
     TransactionalProducer producer = producers.create(transactionId(input, "failure"));
-    boolean committed = false;
+    boolean commitStarted = false;
     try {
       producer.beginTransaction();
+      String key = streamKey(input.sagaId(), input.runId());
       producer.appendStream(
           config.topics().state(),
-          streamKey(input.sagaId(), input.runId()),
+          key,
           transition.expectedStateVersion(),
           transition.statePayload(),
           "saga.state.failed",
           1,
           "");
       for (SagaHistoryEvent event : transition.history()) {
-        producer.publish(config.topics().history(), -1, event.toJson(), event.getHistoryEventId());
+        producer.publish(config.topics().history(), -1, event.toJson(), key);
       }
-      producer.commitTransaction();
-      committed = true;
+      commitStarted = true;
+      commitWithRetry(producer);
     } finally {
-      if (!committed) {
+      if (!commitStarted) {
         try {
           producer.abortTransaction();
         } catch (RuntimeException ignored) {
         }
       }
       producer.close();
+    }
+  }
+
+  private static void commitWithRetry(TransactionalProducer producer) {
+    try {
+      producer.commitTransaction();
+    } catch (CursusConnectionException uncertain) {
+      producer.commitTransaction();
     }
   }
 

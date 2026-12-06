@@ -161,7 +161,7 @@ class CrossLanguageConformanceTest {
         CursusMessage.builder()
             .offset(7)
             .seqNum(9)
-            .payload("  opaque\0한글\tpayload  ")
+            .payload("  opaque\0café\tpayload  ")
             .key("aggregate-7")
             .producerId("producer-1")
             .epoch(-2)
@@ -189,5 +189,14 @@ class CrossLanguageConformanceTest {
     assertThat(decoded.getEpoch()).isEqualTo(-2);
     assertThat(decoded.getTransactionState()).isEqualTo("aborted");
     assertThat(decoded.getControlBatchKey()).containsExactly(0, 1, (byte) 0xff);
+
+    message.setEventId("event-17");
+    message.setPayloadDigest("sha256-digest");
+    CursusMessage withIdentity =
+        ProtocolDecoder.decodeBatchMessages(
+                ProtocolEncoder.encodeBatchMessages("events", 2, List.of(message), "all", true, 9))
+            .get(0);
+    assertThat(withIdentity.getEventId()).isEqualTo("event-17");
+    assertThat(withIdentity.getPayloadDigest()).isEqualTo("sha256-digest");
   }
 }

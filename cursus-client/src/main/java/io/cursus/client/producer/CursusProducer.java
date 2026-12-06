@@ -45,6 +45,7 @@ public class CursusProducer implements AutoCloseable {
   private final Set<CompletableFuture<Void>> inflightFutures = ConcurrentHashMap.newKeySet();
   private final AtomicLong batchIdGenerator = new AtomicLong(0);
   private final AtomicReference<RuntimeException> deliveryFailure = new AtomicReference<>();
+  private final AtomicReference<RuntimeException> reportedDeliveryFailure = new AtomicReference<>();
   private final Map<Integer, String> partitionLeaders = new ConcurrentHashMap<>();
   private final String producerId;
   private final int producerEpoch;
@@ -253,7 +254,7 @@ public class CursusProducer implements AutoCloseable {
         throw new CursusConnectionException("Producer flush was interrupted", e);
       } catch (ExecutionException e) {
         Throwable cause = e.getCause();
-        if (cause instanceof RuntimeException runtime) throw runtime;
+        if (cause instanceof RuntimeException runtime) throw reportDeliveryFailure(runtime);
         throw new CursusConnectionException("Producer flush failed", cause);
       }
     }
@@ -281,11 +282,12 @@ public class CursusProducer implements AutoCloseable {
     closed.set(true);
     if (resourcesClosed.compareAndSet(false, true)) {
       lingerScheduler.shutdown();
+      RuntimeException reported = reportedDeliveryFailure.get();
       RuntimeException failure = null;
       try {
         flush();
       } catch (RuntimeException exception) {
-        failure = exception;
+        if (exception != reported) failure = exception;
       } finally {
         flushExecutor.shutdown();
         try {
@@ -462,7 +464,12 @@ public class CursusProducer implements AutoCloseable {
 
   private void throwDeliveryFailure() {
     RuntimeException failure = deliveryFailure.get();
-    if (failure != null) throw failure;
+    if (failure != null) throw reportDeliveryFailure(failure);
+  }
+
+  private RuntimeException reportDeliveryFailure(RuntimeException failure) {
+    reportedDeliveryFailure.set(failure);
+    return failure;
   }
 
   public record PartitionStat(int partitionId, int pendingCount) {}

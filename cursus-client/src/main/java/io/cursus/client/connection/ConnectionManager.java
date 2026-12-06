@@ -16,6 +16,7 @@ import io.netty.channel.socket.SocketChannel;
 import io.netty.channel.socket.nio.NioSocketChannel;
 import io.netty.handler.ssl.SslContext;
 import io.netty.handler.ssl.SslContextBuilder;
+import io.netty.handler.ssl.SslProvider;
 import java.io.File;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
@@ -286,12 +287,13 @@ public class ConnectionManager implements AutoCloseable {
                       @Override
                       protected void initChannel(SocketChannel channel) {
                         if (sslContext != null) {
-                          channel
-                              .pipeline()
-                              .addFirst(
-                                  "ssl",
-                                  sslContext.newHandler(
-                                      channel.alloc(), address.host(), address.port()));
+                          var ssl =
+                              sslContext.newHandler(
+                                  channel.alloc(), address.host(), address.port());
+                          var parameters = ssl.engine().getSSLParameters();
+                          parameters.setEndpointIdentificationAlgorithm("HTTPS");
+                          ssl.engine().setSSLParameters(parameters);
+                          channel.pipeline().addFirst("ssl", ssl);
                         }
                         channel
                             .pipeline()
@@ -378,15 +380,19 @@ public class ConnectionManager implements AutoCloseable {
   }
 
   static SslContext buildSslContext(String tlsCertPath, String tlsKeyPath) {
-    if ((tlsCertPath == null || tlsCertPath.isEmpty())
-        != (tlsKeyPath == null || tlsKeyPath.isEmpty())) {
+    return buildSslContext(tlsCertPath, tlsKeyPath, null);
+  }
+
+  static SslContext buildSslContext(String tlsCertPath, String tlsKeyPath, SslProvider provider) {
+    if (tlsCertPath == null || tlsCertPath.isEmpty()) {
       if (tlsKeyPath != null && !tlsKeyPath.isEmpty()) {
         throw new IllegalArgumentException("tlsCertPath is required with tlsKeyPath");
       }
+      return null;
     }
-    if (tlsCertPath == null || tlsCertPath.isEmpty()) return null;
     try {
       SslContextBuilder builder = SslContextBuilder.forClient().trustManager(new File(tlsCertPath));
+      if (provider != null) builder.sslProvider(provider);
       if (tlsKeyPath != null && !tlsKeyPath.isEmpty()) {
         builder.keyManager(new File(tlsCertPath), new File(tlsKeyPath));
       }

@@ -16,9 +16,7 @@ public final class ProtocolEncoder {
 
   private static final int BATCH_VERSION = 2;
   private static final int BATCH_FLAG_IDEMPOTENT = 1;
-  // Keep emitting v2 until v3 is part of the released broker compatibility baseline. The decoder
-  // accepts v3 so clients can safely read records emitted by newer brokers during a rollout.
-  private static final int RECORD_VERSION = 2;
+  private static final int RECORD_VERSION = 3;
   private static final long RECORD_TIMESTAMP = 1L;
   private static final long RECORD_PRODUCER = 1L << 1;
   private static final long RECORD_KEY = 1L << 2;
@@ -34,6 +32,8 @@ public final class ProtocolEncoder {
   private static final long RECORD_CONTROL_COORDINATOR_EPOCH = 1L << 12;
   private static final long RECORD_CONTROL_KEY = 1L << 13;
   private static final long RECORD_CONTROL_VALUE = 1L << 14;
+  private static final long RECORD_EVENT_ID = 1L << 15;
+  private static final long RECORD_PAYLOAD_DIGEST = 1L << 16;
 
   private ProtocolEncoder() {}
 
@@ -112,6 +112,8 @@ public final class ProtocolEncoder {
     }
     if ((presence & RECORD_CONTROL_KEY) != 0) writer.bytes(message.getControlBatchKey());
     if ((presence & RECORD_CONTROL_VALUE) != 0) writer.bytes(message.getControlBatchValue());
+    if ((presence & RECORD_EVENT_ID) != 0) writer.string(message.getEventId());
+    if ((presence & RECORD_PAYLOAD_DIGEST) != 0) writer.string(message.getPayloadDigest());
     return writer.toByteArray();
   }
 
@@ -141,6 +143,8 @@ public final class ProtocolEncoder {
     }
     if (message.getControlBatchKey() != null) presence |= RECORD_CONTROL_KEY;
     if (message.getControlBatchValue() != null) presence |= RECORD_CONTROL_VALUE;
+    if (!valueOrEmpty(message.getEventId()).isEmpty()) presence |= RECORD_EVENT_ID;
+    if (!valueOrEmpty(message.getPayloadDigest()).isEmpty()) presence |= RECORD_PAYLOAD_DIGEST;
     return presence;
   }
 

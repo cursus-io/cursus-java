@@ -267,7 +267,7 @@ public final class BrokerSagaRuntime {
     private String toJson() {
       try {
         Map<String, Object> result = new LinkedHashMap<>();
-        result.put("schema_version", 1);
+        result.put("schema_version", 2);
         result.put("saga_type", sagaType);
         result.put("saga_id", sagaId);
         result.put("run_id", runId);
@@ -283,7 +283,7 @@ public final class BrokerSagaRuntime {
     private static StateRecord fromJson(String raw) {
       try {
         Map<String, Object> value = JSON.readValue(raw, new TypeReference<>() {});
-        if (!Integer.valueOf(1).equals(value.get("schema_version"))) {
+        if (!List.of(1, 2).contains(value.get("schema_version"))) {
           throw new IllegalArgumentException("unsupported broker Saga state schema");
         }
         @SuppressWarnings("unchecked")
@@ -356,26 +356,39 @@ public final class BrokerSagaRuntime {
   }
 
   @SuppressWarnings("unchecked")
-  private static SagaState stateFromMap(Map<String, Object> value) {
+  static SagaState stateFromMap(Map<String, Object> value) {
+    if (value.containsKey("ID")) {
+      value = legacyStateFields(value);
+    }
+    if (value.get("deadlines") instanceof Map<?, ?> deadlines && !deadlines.isEmpty()) {
+      throw new IllegalStateException(
+          "this Saga run requires a worker with durable deadline support");
+    }
     SagaState state =
         new SagaState(
             string(value, "saga_id"), string(value, "saga_type"), string(value, "association_key"));
     state.setCorrelationId(string(value, "correlation_id"));
     state.setStatus(string(value, "status"));
     state.setStepId(string(value, "step_id"));
-    state.setData((Map<String, Object>) value.getOrDefault("data", Map.of()));
+    Object data = value.get("data");
+    if (data != null && !(data instanceof Map<?, ?>)) {
+      throw new IllegalArgumentException("cross-SDK Saga data must be a JSON object");
+    }
+    state.setData(data == null ? new LinkedHashMap<>() : (Map<String, Object>) data);
     state.setRetryCount(number(value, "retry_count").intValue());
     state.setLastError(string(value, "last_error"));
     state.setRunId(string(value, "run_id"));
     state.setNextSequence(number(value, "next_sequence").longValue());
     state.setOutcome(string(value, "outcome"));
     state.setUpdatedAt(Instant.parse(string(value, "updated_at")));
-    Map<String, Object> effects = (Map<String, Object>) value.getOrDefault("effects", Map.of());
+    Map<String, Object> effects =
+        value.get("effects") instanceof Map<?, ?> map ? (Map<String, Object>) map : Map.of();
     for (Map.Entry<String, Object> entry : effects.entrySet()) {
       Map<String, Object> effectMap = (Map<String, Object>) entry.getValue();
       SagaState.EffectState effect =
           new SagaState.EffectState(string(effectMap, "effect_id"), string(effectMap, "step_id"));
-      effect.setStatus(string(effectMap, "status"));
+      String status = string(effectMap, "status");
+      effect.setStatus("ENQUEUED".equals(status) ? SagaState.PENDING : status);
       effect.setCommandId(string(effectMap, "command_id"));
       effect.setPublished(Boolean.TRUE.equals(effectMap.get("published")));
       effect.setAttempts(number(effectMap, "attempts").intValue());
@@ -394,6 +407,89 @@ public final class BrokerSagaRuntime {
       state.setCompensation(result);
     }
     return state;
+  }
+
+  @SuppressWarnings("unchecked")
+  private static Map<String, Object> legacyStateFields(Map<String, Object> state) {
+    Map<String, Object> value =
+        remap(
+            state,
+            "ID",
+            "saga_id",
+            "Type",
+            "saga_type",
+            "AssociationKey",
+            "association_key",
+            "CorrelationID",
+            "correlation_id",
+            "Status",
+            "status",
+            "Step",
+            "step_id",
+            "Data",
+            "data",
+            "RetryCount",
+            "retry_count",
+            "LastError",
+            "last_error",
+            "RunID",
+            "run_id",
+            "NextSequence",
+            "next_sequence",
+            "Outcome",
+            "outcome",
+            "UpdatedAt",
+            "updated_at",
+            "Effects",
+            "effects",
+            "Deadlines",
+            "deadlines");
+    if (value.get("data") instanceof String data) {
+      if (data.isEmpty()) {
+        value.put("data", new LinkedHashMap<>());
+      } else if (data.stripLeading().startsWith("{")) {
+        try {
+          value.put("data", JSON.readValue(data, new TypeReference<Map<String, Object>>() {}));
+        } catch (Exception e) {
+          throw new IllegalArgumentException("invalid legacy Saga data", e);
+        }
+      }
+    }
+    if (value.get("effects") instanceof Map<?, ?> effects) {
+      Map<String, Object> normalized = new LinkedHashMap<>();
+      effects.forEach(
+          (id, effect) ->
+              normalized.put(
+                  id.toString(),
+                  remap(
+                      (Map<String, Object>) effect,
+                      "ID",
+                      "effect_id",
+                      "Step",
+                      "step_id",
+                      "Status",
+                      "status",
+                      "CommandID",
+                      "command_id",
+                      "Published",
+                      "published",
+                      "Attempts",
+                      "attempts",
+                      "LastError",
+                      "last_error",
+                      "UpdatedAt",
+                      "updated_at")));
+      value.put("effects", normalized);
+    }
+    return value;
+  }
+
+  private static Map<String, Object> remap(Map<String, Object> value, String... names) {
+    Map<String, Object> result = new LinkedHashMap<>();
+    for (int i = 0; i < names.length; i += 2) {
+      if (value.containsKey(names[i])) result.put(names[i + 1], value.get(names[i]));
+    }
+    return result;
   }
 
   private static Number number(Map<String, Object> value, String key) {

@@ -3,6 +3,10 @@ name: Release
 on:
   workflow_dispatch:
     inputs:
+      broker_revision:
+        description: '40-character Cursus broker commit to verify'
+        required: true
+        type: string
       version:
         description: 'Release version (e.g. 0.1.0)'
         required: true
@@ -11,8 +15,21 @@ on:
 permissions:
   contents: write
 
+concurrency:
+  group: sdk-release
+
 jobs:
+  verify:
+    if: github.ref == 'refs/heads/main'
+    uses: ./.github/workflows/ci.yml
+    permissions:
+      contents: read
+      checks: write
+    with:
+      broker_revision: ${{ inputs.broker_revision }}
+
   release:
+    needs: verify
     name: Release
     runs-on: ubuntu-latest
     environment:
@@ -33,28 +50,48 @@ jobs:
 
       - name: Validate release version
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          if [[ ! "${{ inputs.version }}" =~ ^[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z]+)*$ ]]; then
+          if [[ ! "$RELEASE_VERSION" =~ ^[0-9]+(\.[0-9]+){2}([.-][0-9A-Za-z]+)*$ ]]; then
             echo "version must be a package version like 0.1.0 or 0.1.1-rc.1; do not include a leading v"
+            exit 1
+          fi
+          if [[ "$RELEASE_VERSION" == *-SNAPSHOT ]] ||
+             ! grep -Fxq "version=$RELEASE_VERSION" gradle.properties; then
+            echo "release version must match the published version committed in gradle.properties"
             exit 1
           fi
 
       - name: Build
-        run: ./gradlew -Pversion=${{ inputs.version }} build
+        run: ./gradlew build
 
       - name: Stage signed artifacts for Central Portal
         run: |
-          ./gradlew -Pversion=${{ inputs.version }} \
+          ./gradlew \
             :cursus-client:publishMavenJavaPublicationToCentralBundleRepository \
             :cursus-spring-boot-starter:publishMavenJavaPublicationToCentralBundleRepository
         env:
           GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
           GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
 
+      - name: Verify staged dependency metadata
+        run: bash scripts/check-staged-artifacts.sh --staged
+
       - name: Create Central Portal bundle
         shell: bash
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           cd build/central-staging
+          for artifact in cursus-client cursus-spring-boot-starter; do
+            path="io/github/cursus-io/$artifact/$RELEASE_VERSION/$artifact-$RELEASE_VERSION"
+            for extension in jar pom; do
+              test -s "$path.$extension"
+              test -s "$path.$extension.asc"
+            done
+            jar tf "$path.jar" > /dev/null
+          done
           zip -r ../central-bundle.zip .
 
       - name: Upload bundle to Central Portal
@@ -62,17 +99,20 @@ jobs:
         env:
           OSSRH_USERNAME: ${{ secrets.OSSRH_USERNAME }}
           OSSRH_PASSWORD: ${{ secrets.OSSRH_PASSWORD }}
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
           token=$(printf "%s:%s" "$OSSRH_USERNAME" "$OSSRH_PASSWORD" | base64 -w0)
           curl --fail --request POST \
             --header "Authorization: Bearer $token" \
             --form bundle=@build/central-bundle.zip \
-            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=cursus-java-${{ inputs.version }}"
+            "https://central.sonatype.com/api/v1/publisher/upload?publishingType=AUTOMATIC&name=cursus-java-${RELEASE_VERSION}"
 
       - name: Create Git tag
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
         run: |
-          git tag "v${{ inputs.version }}"
-          git push origin "v${{ inputs.version }}"
+          git tag "v$RELEASE_VERSION"
+          git push origin "refs/tags/v$RELEASE_VERSION"
 
       - name: Create GitHub release
         uses: softprops/action-gh-release@v3
@@ -121,6 +161,8 @@ jobs:
             ```
 
             ## Compatibility
+
+            Broker revision verified in CI: `${{ inputs.broker_revision }}`.
 
             - Java 17 or later.
             - Java 21 or later is recommended for virtual-thread execution.
