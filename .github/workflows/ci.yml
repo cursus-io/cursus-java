@@ -9,7 +9,6 @@ on:
   push:
     branches: [ main ]
   pull_request:
-    branches: [ main ]
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -118,6 +117,21 @@ jobs:
         run: >-
           ./gradlew :cursus-client:test
           --tests '*E2E*'
+      - name: Start a fresh broker with two transaction slots
+        working-directory: cursus-broker/test/e2e
+        run: |
+          docker compose down --volumes --remove-orphans
+          cat > "$RUNNER_TEMP/transaction-limit.compose.yml" <<'YAML'
+          services:
+            broker:
+              environment:
+                MAX_TRANSACTIONS: "2"
+          YAML
+          docker compose -f docker-compose.yml -f "$RUNNER_TEMP/transaction-limit.compose.yml" up --detach --wait
+      - name: Verify event batch reuse at the transaction limit
+        env:
+          CURSUS_TXN_LIMIT_TEST_BROKER: localhost:10000
+        run: ./gradlew :cursus-client:test --tests '*EventStoreBatchReuseE2ETest'
       - name: Collect Broker logs
         if: always()
         working-directory: cursus-broker/test/e2e

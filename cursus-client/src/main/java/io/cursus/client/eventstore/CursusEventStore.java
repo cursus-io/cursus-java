@@ -22,7 +22,6 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
   private static final Logger log = LoggerFactory.getLogger(CursusEventStore.class);
   private static final ObjectMapper MAPPER = new ObjectMapper();
 
-  private final List<String> addrs;
   private String addr;
   private final String topic;
   private final String producerId;
@@ -32,6 +31,7 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
   private final String authToken;
   private final String tlsCertPath;
   private final String tlsKeyPath;
+  private final TransactionalProducer batchProducer;
   private BlockingWireConnection connection;
 
   public CursusEventStore(String addr, String topic, String producerId) {
@@ -69,8 +69,8 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     if ((principal == null || principal.isBlank()) != (authToken == null || authToken.isBlank())) {
       throw new IllegalArgumentException("principal and authToken must be configured together");
     }
-    this.addrs = List.copyOf(addrs);
-    this.addr = this.addrs.get(0);
+    List<String> brokers = List.copyOf(addrs);
+    this.addr = brokers.get(0);
     this.topic = topic;
     this.producerId = producerId;
     this.timeoutMs = timeoutMs;
@@ -79,6 +79,18 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     this.authToken = authToken;
     this.tlsCertPath = tlsCertPath;
     this.tlsKeyPath = tlsKeyPath;
+    this.batchProducer =
+        new TransactionalProducer(
+            "stream-batch-" + UUID.randomUUID(),
+            brokers,
+            tlsCertPath,
+            tlsKeyPath,
+            this.compressionType,
+            principal,
+            authToken,
+            timeoutMs,
+            3,
+            100);
   }
 
   private BlockingWireConnection getConnection() {
@@ -234,23 +246,12 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     if (currentVersion > Long.MAX_VALUE - events.size()) {
       throw new ArithmeticException("event batch exceeds the maximum stream version");
     }
-    try (TransactionalProducer producer =
-        new TransactionalProducer(
-            "stream-batch-" + UUID.randomUUID(),
-            addrs,
-            tlsCertPath,
-            tlsKeyPath,
-            compressionType,
-            principal,
-            authToken,
-            timeoutMs,
-            3,
-            100)) {
-      producer.beginTransaction();
+    synchronized (batchProducer) {
+      batchProducer.beginTransaction();
       long version = currentVersion;
       try {
         for (Event event : events) {
-          producer.appendStream(
+          batchProducer.appendStream(
               topic,
               key,
               ++version,
@@ -261,16 +262,16 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
         }
       } catch (RuntimeException e) {
         try {
-          producer.abortTransaction();
+          batchProducer.abortTransaction();
         } catch (RuntimeException abort) {
           e.addSuppressed(abort);
         }
         throw e;
       }
       try {
-        producer.commitTransaction();
+        batchProducer.commitTransaction();
       } catch (CursusConnectionException e) {
-        producer.commitTransaction();
+        batchProducer.commitTransaction();
       }
     }
   }
