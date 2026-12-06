@@ -1,5 +1,9 @@
 package io.cursus.client.transaction;
 
+import io.cursus.client.exception.CursusBrokerException;
+import io.cursus.client.exception.CursusConnectionException;
+import io.cursus.client.exception.CursusProducerFencedException;
+import io.cursus.client.exception.CursusProtocolException;
 import io.cursus.client.protocol.BrokerCommandClient;
 import io.cursus.client.protocol.CommandBuilder;
 import io.cursus.client.protocol.ProtocolDecoder;
@@ -17,6 +21,7 @@ public class TransactionalProducer implements AutoCloseable {
   private String producerId = "";
   private long epoch;
   private boolean needsReinitialization;
+  private Boolean pendingCommitDecision;
   private final Map<String, Long> sequenceByTopic = new HashMap<>();
 
   public TransactionalProducer(String transactionalId, List<String> brokers) {
@@ -55,11 +60,8 @@ public class TransactionalProducer implements AutoCloseable {
       int timeoutMs,
       int maxRetries,
       long backoffMs) {
-    if (transactionalId == null || transactionalId.isBlank()) {
-      throw new IllegalArgumentException("transactionalId is required");
-    }
-    this.transactionalId = transactionalId;
-    this.client =
+    this(
+        transactionalId,
         new BrokerCommandClient(
             brokers,
             timeoutMs,
@@ -69,7 +71,22 @@ public class TransactionalProducer implements AutoCloseable {
             tlsKeyPath,
             compressionType,
             principal,
-            authToken);
+            authToken),
+        principal,
+        authToken);
+  }
+
+  TransactionalProducer(String transactionalId, BrokerCommandClient client) {
+    this(transactionalId, client, null, null);
+  }
+
+  private TransactionalProducer(
+      String transactionalId, BrokerCommandClient client, String principal, String authToken) {
+    if (transactionalId == null || transactionalId.isBlank()) {
+      throw new IllegalArgumentException("transactionalId is required");
+    }
+    this.transactionalId = transactionalId;
+    this.client = client;
     this.principal = principal;
     this.authToken = authToken;
   }
@@ -97,6 +114,7 @@ public class TransactionalProducer implements AutoCloseable {
   }
 
   public ProtocolDecoder.ProducerSession initProducerId() {
+    requireNoPendingDecision();
     String response =
         client.sendTransaction(transactionalId, CommandBuilder.initProducerId(transactionalId));
     ProtocolDecoder.ProducerSession session = ProtocolDecoder.decodeProducerSession(response);
@@ -107,14 +125,25 @@ public class TransactionalProducer implements AutoCloseable {
     return session;
   }
 
+  /** Finishes any pending decision on the old epoch before opening a new transaction. */
   public void beginTransaction() {
+    finishPendingDecision();
     if (needsReinitialization) {
       initProducerId();
     } else {
       ensureSession();
     }
-    client.sendTransaction(
-        transactionalId, CommandBuilder.beginTxn(transactionalId, producerId, epoch));
+    try {
+      client.sendTransaction(
+          transactionalId, CommandBuilder.beginTxn(transactionalId, producerId, epoch));
+    } catch (CursusConnectionException | CursusProtocolException e) {
+      // No writes were staged, so an unacknowledged BEGIN can only be cleaned up by aborting.
+      pendingCommitDecision = false;
+      throw e;
+    } catch (CursusBrokerException e) {
+      if (e.isRetryable()) pendingCommitDecision = false;
+      throw e;
+    }
   }
 
   public void publish(String topic, String message) {
@@ -122,6 +151,7 @@ public class TransactionalProducer implements AutoCloseable {
   }
 
   public void publish(String topic, int partition, String message, String key) {
+    requireNoPendingDecision();
     ensureSession();
     long sequence = nextSequence(topic);
     String command =
@@ -153,6 +183,7 @@ public class TransactionalProducer implements AutoCloseable {
     if (topic == null || topic.isBlank() || key == null || key.isBlank() || expectedVersion <= 0) {
       throw new IllegalArgumentException("topic, key, and positive expectedVersion are required");
     }
+    requireNoPendingDecision();
     ensureSession();
     long sequence = nextSequence(topic);
     client.sendTransaction(
@@ -175,6 +206,7 @@ public class TransactionalProducer implements AutoCloseable {
 
   public void sendOffsetsToTransaction(
       String topic, String group, String member, int generation, Map<Integer, Long> offsets) {
+    requireNoPendingDecision();
     ensureSession();
     if (offsets == null || offsets.isEmpty()) {
       throw new IllegalArgumentException("offsets must not be empty");
@@ -213,10 +245,50 @@ public class TransactionalProducer implements AutoCloseable {
   }
 
   private void endTransaction(boolean commit) {
+    if (pendingCommitDecision != null && pendingCommitDecision != commit) {
+      throw new IllegalStateException("cannot change an unresolved transaction decision");
+    }
     ensureSession();
-    client.sendTransaction(
-        transactionalId, CommandBuilder.endTxn(transactionalId, producerId, epoch, commit));
+    pendingCommitDecision = commit;
+    try {
+      client.sendTransaction(
+          transactionalId, CommandBuilder.endTxn(transactionalId, producerId, epoch, commit));
+    } catch (CursusBrokerException e) {
+      String code = e.getCode();
+      if (e instanceof CursusProducerFencedException
+          || "transaction_not_found".equalsIgnoreCase(code)
+          || (commit
+              && ("transaction_aborted".equalsIgnoreCase(code)
+                  || "offset_regression".equalsIgnoreCase(code)
+                  || ("transaction_commit_failed".equalsIgnoreCase(code)
+                      && "open".equalsIgnoreCase(e.getFields().get("state")))))) {
+        allowSessionRenewal();
+      }
+      throw e;
+    }
+    allowSessionRenewal();
+  }
+
+  private void finishPendingDecision() {
+    if (pendingCommitDecision == null) return;
+    try {
+      endTransaction(pendingCommitDecision);
+    } catch (CursusBrokerException e) {
+      if (pendingCommitDecision != null || !"transaction_aborted".equalsIgnoreCase(e.getCode())) {
+        throw e;
+      }
+    }
+  }
+
+  private void allowSessionRenewal() {
+    pendingCommitDecision = null;
     needsReinitialization = true;
+  }
+
+  private void requireNoPendingDecision() {
+    if (pendingCommitDecision != null) {
+      throw new IllegalStateException("transaction decision is unresolved");
+    }
   }
 
   private void ensureSession() {

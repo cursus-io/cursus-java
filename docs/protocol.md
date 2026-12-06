@@ -205,6 +205,10 @@ END_TXN transactional_id=orders-worker producerId=p-1 epoch=1 result=commit
 
 Successful transaction commit applies staged records and staged offsets inside the broker. Abort discards them. Offset regression during commit is a transaction failure and does not update local committed offset state. Authorization failures and stale producer epoch fencing are terminal for the current producer session.
 
+For an unresolved `END_TXN` acknowledgement or a `transaction_commit_failed` response with `state=committing`, the SDK retries the same decision on its original epoch before starting another transaction. If the broker rejects the commit with `offset_regression` or `transaction_commit_failed state=open`, the SDK reports the error and allows the caller to abort on that epoch. Producer fencing and `transaction_not_found` terminate retries on that epoch. The SDK surfaces the error and permits explicit session initialization.
+
+Kafka's [KIP-98](https://cwiki.apache.org/confluence/display/KAFKA/KIP-98+-+Exactly+Once+Delivery+and+Transactional+Messaging) and [Kafka 4.1 producer implementation](https://github.com/apache/kafka/blob/4.1.0/clients/src/main/java/org/apache/kafka/clients/producer/internals/TransactionManager.java#L1579-L1647) distinguish retriable end-transaction failures, abortable failures, and fatal producer fencing. Cursus uses the coordinator's reported transaction state to identify abortable commit rejections and supports explicit renewal on the same client after fencing. SDK recovery sends transaction control requests without replaying record payloads. The coordinator may still need to finish abort markers and offset reservation cleanup when initializing a replacement epoch.
+
 ## Compression
 
 When `compressionType` is not `"none"`, the entire encoded batch body is compressed before being wrapped in the length-prefixed frame:
