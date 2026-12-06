@@ -3,6 +3,7 @@ package io.cursus.client.framework;
 import io.cursus.client.eventstore.AppendResult;
 import io.cursus.client.eventstore.StreamData;
 import io.cursus.client.eventstore.StreamEvent;
+import java.util.ArrayList;
 import java.util.List;
 import java.util.function.Function;
 
@@ -50,13 +51,13 @@ public final class AggregateRepository<A extends Aggregate> {
 
   public void save(A aggregate, List<EventEnvelope> events) {
     if (aggregate == null) throw new IllegalArgumentException("aggregate is required");
-    if (events.size() > 1) {
-      throw new IllegalArgumentException(
-          "saving multiple events is not supported without atomic batch append");
-    }
-    long expected = aggregate.version();
+    if (events.isEmpty()) return;
+    long current = aggregate.version();
+    long expected = current;
+    List<EventEnvelope> prepared = new ArrayList<>(events.size());
     for (EventEnvelope source : events) {
-      long next = ++expected;
+      long next = Math.incrementExact(expected);
+      expected = next;
       String aggregateType =
           blank(source.aggregateType()) ? aggregate.type() : source.aggregateType();
       String aggregateId = blank(source.aggregateId()) ? aggregate.id() : source.aggregateId();
@@ -76,11 +77,23 @@ public final class AggregateRepository<A extends Aggregate> {
               source.associationKey(),
               source.causationId(),
               source.payload());
-      AppendResult result = store.append(aggregate.id(), next - 1, event.toEvent());
-      if (result.getVersion() != next) {
+      prepared.add(event);
+    }
+    if (prepared.size() == 1) {
+      EventEnvelope event = prepared.get(0);
+      AppendResult result = store.appendExpected(aggregate.id(), current, event.toEvent());
+      if (result.getVersion() != event.aggregateVersion()) {
         throw new IllegalStateException(
-            "append returned version " + result.getVersion() + ", expected " + next);
+            "append returned version "
+                + result.getVersion()
+                + ", expected "
+                + event.aggregateVersion());
       }
+    } else {
+      store.appendBatch(
+          aggregate.id(), current, prepared.stream().map(EventEnvelope::toEvent).toList());
+    }
+    for (EventEnvelope event : prepared) {
       aggregate.apply(event);
     }
   }

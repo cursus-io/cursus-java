@@ -4,13 +4,17 @@ import io.cursus.client.exception.CursusConnectionException;
 import io.cursus.client.exception.CursusProtocolException;
 import io.cursus.client.protocol.ProtocolDecoder;
 import io.cursus.client.protocol.WireProtocol;
+import io.netty.handler.ssl.JdkSslContext;
+import io.netty.handler.ssl.SslProvider;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import javax.net.ssl.SSLSocket;
 
 /** Small blocking Wire v2 connection used by the synchronous event-store API. */
 public final class BlockingWireConnection implements AutoCloseable {
@@ -31,14 +35,43 @@ public final class BlockingWireConnection implements AutoCloseable {
 
   public BlockingWireConnection(
       String address, int timeoutMs, String compressionType, String principal, String authToken) {
+    this(address, timeoutMs, compressionType, principal, authToken, null, null);
+  }
+
+  public BlockingWireConnection(
+      String address,
+      int timeoutMs,
+      String compressionType,
+      String principal,
+      String authToken,
+      String tlsCertPath,
+      String tlsKeyPath) {
+    Socket connected = null;
     try {
       if ((principal == null || principal.isBlank())
           != (authToken == null || authToken.isBlank())) {
         throw new IllegalArgumentException("principal and authToken must be configured together");
       }
-      String[] parts = address.split(":");
-      socket = new Socket(parts[0], Integer.parseInt(parts[1]));
-      socket.setSoTimeout(timeoutMs);
+      int separator = address.lastIndexOf(':');
+      String host = address.substring(0, separator);
+      if (host.startsWith("[") && host.endsWith("]")) host = host.substring(1, host.length() - 1);
+      int port = Integer.parseInt(address.substring(separator + 1));
+      var ssl =
+          (JdkSslContext)
+              ConnectionManager.buildSslContext(tlsCertPath, tlsKeyPath, SslProvider.JDK);
+      connected = new Socket();
+      connected.connect(new InetSocketAddress(host, port), timeoutMs);
+      connected.setSoTimeout(timeoutMs);
+      if (ssl != null) {
+        var tls =
+            (SSLSocket) ssl.context().getSocketFactory().createSocket(connected, host, port, true);
+        connected = tls;
+        var parameters = tls.getSSLParameters();
+        parameters.setEndpointIdentificationAlgorithm("HTTPS");
+        tls.setSSLParameters(parameters);
+        tls.startHandshake();
+      }
+      socket = connected;
       input = socket.getInputStream();
       output = socket.getOutputStream();
       compression = negotiate(WireProtocol.compressionFromName(compressionType));
@@ -50,6 +83,13 @@ public final class BlockingWireConnection implements AutoCloseable {
         ProtocolDecoder.requireOk(response, "authentication");
       }
     } catch (Exception exception) {
+      if (connected != null) {
+        try {
+          connected.close();
+        } catch (IOException closeFailure) {
+          exception.addSuppressed(closeFailure);
+        }
+      }
       throw new CursusConnectionException("Failed to establish Wire v2 connection", exception);
     }
   }

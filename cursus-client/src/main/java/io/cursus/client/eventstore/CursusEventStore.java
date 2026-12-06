@@ -9,9 +9,11 @@ import io.cursus.client.framework.EventEnvelope;
 import io.cursus.client.framework.StreamStore;
 import io.cursus.client.message.CursusMessage;
 import io.cursus.client.protocol.ProtocolDecoder;
+import io.cursus.client.transaction.TransactionalProducer;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.UUID;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -28,6 +30,8 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
   private final String compressionType;
   private final String principal;
   private final String authToken;
+  private final String tlsCertPath;
+  private final String tlsKeyPath;
   private BlockingWireConnection connection;
 
   public CursusEventStore(String addr, String topic, String producerId) {
@@ -46,6 +50,19 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
       String compressionType,
       String principal,
       String authToken) {
+    this(addrs, topic, producerId, timeoutMs, compressionType, principal, authToken, null, null);
+  }
+
+  public CursusEventStore(
+      List<String> addrs,
+      String topic,
+      String producerId,
+      int timeoutMs,
+      String compressionType,
+      String principal,
+      String authToken,
+      String tlsCertPath,
+      String tlsKeyPath) {
     if (addrs == null || addrs.isEmpty()) {
       throw new IllegalArgumentException("at least one broker address is required");
     }
@@ -60,12 +77,15 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     this.compressionType = compressionType == null ? "none" : compressionType;
     this.principal = principal;
     this.authToken = authToken;
+    this.tlsCertPath = tlsCertPath;
+    this.tlsKeyPath = tlsKeyPath;
   }
 
   private BlockingWireConnection getConnection() {
     if (connection == null) {
       connection =
-          new BlockingWireConnection(addr, timeoutMs, compressionType, principal, authToken);
+          new BlockingWireConnection(
+              addr, timeoutMs, compressionType, principal, authToken, tlsCertPath, tlsKeyPath);
     }
     return connection;
   }
@@ -197,6 +217,64 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     }
   }
 
+  /** Appends using the version before this event, matching the Go EventStore contract. */
+  @Override
+  public AppendResult appendExpected(String key, long currentVersion, Event event) {
+    if (currentVersion < 0)
+      throw new IllegalArgumentException("currentVersion must be nonnegative");
+    return append(key, Math.addExact(currentVersion, 1), event);
+  }
+
+  /** Atomically appends consecutive events using the version before the first event. */
+  @Override
+  public void appendBatch(String key, long currentVersion, List<Event> events) {
+    if (currentVersion < 0)
+      throw new IllegalArgumentException("currentVersion must be nonnegative");
+    if (events.isEmpty()) return;
+    if (currentVersion > Long.MAX_VALUE - events.size()) {
+      throw new ArithmeticException("event batch exceeds the maximum stream version");
+    }
+    try (TransactionalProducer producer =
+        new TransactionalProducer(
+            "stream-batch-" + UUID.randomUUID(),
+            addrs,
+            tlsCertPath,
+            tlsKeyPath,
+            compressionType,
+            principal,
+            authToken,
+            timeoutMs,
+            3,
+            100)) {
+      producer.beginTransaction();
+      long version = currentVersion;
+      try {
+        for (Event event : events) {
+          producer.appendStream(
+              topic,
+              key,
+              ++version,
+              event.getPayload(),
+              event.getType(),
+              event.getSchemaVersion(),
+              event.getMetadata());
+        }
+      } catch (RuntimeException e) {
+        try {
+          producer.abortTransaction();
+        } catch (RuntimeException abort) {
+          e.addSuppressed(abort);
+        }
+        throw e;
+      }
+      try {
+        producer.commitTransaction();
+      } catch (CursusConnectionException e) {
+        producer.commitTransaction();
+      }
+    }
+  }
+
   public AppendResult appendEnvelope(String key, long expectedVersion, EventEnvelope source) {
     if (source.aggregateId() != null
         && !source.aggregateId().isBlank()
@@ -221,7 +299,7 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
             source.associationKey(),
             source.causationId(),
             source.payload());
-    return append(key, expectedVersion, event.toEvent());
+    return appendExpected(key, expectedVersion, event.toEvent());
   }
 
   public List<EventEnvelope> readEnvelopes(String key) {
@@ -256,13 +334,16 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
   }
 
   public synchronized StreamData readStream(String key, long fromVersion) {
-    String cmd = "READ_STREAM topic=" + topic + " key=" + key;
-    if (fromVersion > 0) cmd += " from_version=" + fromVersion;
-
     String lastError = "read stream failed";
     for (int attempt = 0; attempt <= 6; attempt++) {
       try {
-        return readStreamOnce(cmd);
+        try {
+          return readStreamOnce(key, fromVersion, true);
+        } catch (CursusException e) {
+          if (!e.getMessage().contains("event_exceeds_page_budget")) throw e;
+          // Older readers could receive one larger response.
+          return readStreamOnce(key, fromVersion, false);
+        }
       } catch (CursusException e) {
         lastError = e.getMessage();
         String leader = leaderFromError(lastError);
@@ -284,7 +365,58 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
     throw new CursusException("readStream: " + lastError);
   }
 
-  private StreamData readStreamOnce(String cmd) throws Exception {
+  private StreamData readStreamOnce(String key, long fromVersion, boolean paged) throws Exception {
+    List<StreamEvent> events = new ArrayList<>();
+    Snapshot snapshot = null;
+    Long throughVersion = null;
+    String replayIdentity = "";
+    long next = Math.max(1, fromVersion);
+    for (int page = 0; page < 1_000_000; page++) {
+      String command = "READ_STREAM topic=" + topic + " key=" + key;
+      if (paged) command += " max_events=256 max_bytes=8388608";
+      if (page > 0 || fromVersion > 0) command += " from_version=" + next;
+      if (throughVersion != null) command += " through_version=" + throughVersion;
+      if (!replayIdentity.isEmpty()) command += " replay_identity=" + replayIdentity;
+      StreamPage response = readStreamPage(command);
+      if (page == 0) {
+        throughVersion = response.streamVersion();
+        replayIdentity = response.replayIdentity();
+        snapshot = response.snapshot();
+        if (snapshot != null) next = Math.max(next, snapshot.getVersion() + 1);
+      } else if (response.snapshot() != null
+          || (!replayIdentity.isEmpty() && !replayIdentity.equals(response.replayIdentity()))
+          || (throughVersion != null && !throughVersion.equals(response.streamVersion()))) {
+        throw new CursusException("readStream: replay boundary changed at version " + next);
+      }
+      for (StreamEvent event : response.events()) {
+        if (event.getVersion() != next || (throughVersion != null && next > throughVersion)) {
+          throw new CursusException("readStream: noncontiguous stream at version " + next);
+        }
+        events.add(event);
+        next++;
+      }
+      if (!response.hasMore()) {
+        if (throughVersion != null && next <= throughVersion) {
+          throw new CursusException("readStream: incomplete stream at version " + next);
+        }
+        return new StreamData(snapshot, events);
+      }
+      if (response.events().isEmpty() || response.nextVersion() != next) {
+        throw new CursusException("readStream: invalid stream page cursor");
+      }
+    }
+    throw new CursusException("readStream: stream page limit exceeded");
+  }
+
+  private record StreamPage(
+      Snapshot snapshot,
+      List<StreamEvent> events,
+      Long streamVersion,
+      String replayIdentity,
+      boolean hasMore,
+      long nextVersion) {}
+
+  private StreamPage readStreamPage(String cmd) throws Exception {
     List<byte[]> responses = getConnection().readStream(cmd);
     if (responses.isEmpty()) throw new CursusException("readStream: empty response");
     byte[] envData = responses.get(0);
@@ -325,7 +457,16 @@ public class CursusEventStore implements AutoCloseable, StreamStore {
       }
     }
 
-    return new StreamData(snapshot, events);
+    if (envelope.has("count") && envelope.path("count").asInt() != events.size()) {
+      throw new CursusException("readStream: stream page count mismatch");
+    }
+    return new StreamPage(
+        snapshot,
+        events,
+        envelope.has("stream_version") ? envelope.path("stream_version").asLong() : null,
+        envelope.path("replay_identity").asText(""),
+        envelope.path("has_more").asBoolean(),
+        envelope.path("next_version").asLong());
   }
 
   public synchronized void saveSnapshot(String key, long version, String payload) {

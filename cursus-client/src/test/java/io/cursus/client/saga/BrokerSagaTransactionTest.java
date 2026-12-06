@@ -3,6 +3,7 @@ package io.cursus.client.saga;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.cursus.client.exception.CursusConnectionException;
 import io.cursus.client.transaction.TransactionalProducer;
 import java.time.Instant;
 import java.util.LinkedHashMap;
@@ -54,6 +55,21 @@ class BrokerSagaTransactionTest {
   }
 
   @Test
+  void retriesAnUnknownSagaCommitWithoutAborting() {
+    RecordingProducer producer = new RecordingProducer("tx", true);
+    BrokerSagaTransaction transaction =
+        new BrokerSagaTransaction(
+            new BrokerSagaTransaction.Config(
+                "orders", "test", "checkout", BrokerSagaTransaction.Topics.defaults()),
+            id -> producer);
+
+    transaction.apply(input("order-42", "run-1", "orders-workers"), transition());
+
+    assertThat(producer.commitCalls).isEqualTo(2);
+    assertThat(producer.aborted).isFalse();
+  }
+
+  @Test
   @SuppressWarnings("unchecked")
   void copiesNestedStateBeforeInvokingTheHandler() {
     SagaState original = new SagaState("order-42", "orders", "order-42");
@@ -92,8 +108,17 @@ class BrokerSagaTransactionTest {
   }
 
   private static final class RecordingProducer extends TransactionalProducer {
+    private final boolean loseCommitResponse;
+    private int commitCalls;
+    private boolean aborted;
+
     private RecordingProducer(String id) {
+      this(id, false);
+    }
+
+    private RecordingProducer(String id, boolean loseCommitResponse) {
       super(id, List.of("unused:1"));
+      this.loseCommitResponse = loseCommitResponse;
     }
 
     @Override
@@ -114,6 +139,15 @@ class BrokerSagaTransactionTest {
         String topic, String group, String member, int generation, Map<Integer, Long> offsets) {}
 
     @Override
-    public void commitTransaction() {}
+    public void commitTransaction() {
+      if (++commitCalls == 1 && loseCommitResponse) {
+        throw new CursusConnectionException("commit response lost");
+      }
+    }
+
+    @Override
+    public void abortTransaction() {
+      aborted = true;
+    }
   }
 }

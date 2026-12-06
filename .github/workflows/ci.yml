@@ -1,6 +1,11 @@
 name: CI
 
 on:
+  workflow_call:
+    inputs:
+      broker_revision:
+        required: true
+        type: string
   push:
     branches: [ main ]
   pull_request:
@@ -13,6 +18,10 @@ concurrency:
 permissions:
   contents: read
   checks: write
+
+env:
+  # Compatibility baseline for ordinary SDK CI. Releases provide their own broker revision.
+  CURSUS_BROKER_BASELINE: '16237d30fd15d4248159a6916401410d7e0ed032'
 
 jobs:
   build-and-test:
@@ -37,6 +46,10 @@ jobs:
 
       - name: Build and Test
         run: ./gradlew build
+
+      - name: Verify published dependency metadata
+        if: matrix.java == '17'
+        run: bash scripts/check-staged-artifacts.sh
 
       - name: Upload Test Results
         uses: dorny/test-reporter@v3
@@ -69,17 +82,25 @@ jobs:
         run: ./gradlew spotbugsMain
 
   event-store-e2e:
-    name: Event sourcing Broker E2E
+    name: SDK broker integration
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - name: Validate pinned broker revision
+        if: inputs.broker_revision != ''
+        env:
+          BROKER_REVISION: ${{ inputs.broker_revision }}
+        run: '[[ "$BROKER_REVISION" =~ ^[0-9a-f]{40}$ ]]'
       - name: Checkout Cursus Broker
         uses: actions/checkout@v7
         with:
           repository: cursus-io/cursus
-          # TXN_APPEND_STREAM landed in Core main via PR #209.
-          ref: main
+          ref: ${{ inputs.broker_revision || env.CURSUS_BROKER_BASELINE }}
           path: cursus-broker
+      - name: Verify Wire command IDs against the broker
+        run: |
+          python3 cursus-broker/scripts/check-sdk-wire-registry.py java .
+          cmp cursus-broker/testdata/client-conformance/wire-v2.json cursus-client/src/test/resources/wire-v2.json
       - name: Start Cursus Broker
         working-directory: cursus-broker/test/e2e
         run: docker compose up --build --detach --wait
@@ -88,15 +109,15 @@ jobs:
           distribution: temurin
           java-version: '17'
       - uses: gradle/actions/setup-gradle@v6
-      - name: Verify EventStore, wire-v2, and broker-native Saga through Cursus
+      - name: Run all SDK integration tests
         env:
           CURSUS_E2E: "true"
+          CURSUS_E2E_REQUIRED: "true"
           CURSUS_E2E_BROKER: localhost:10000
+          CURSUS_CONTRACTS_DIR: ${{ github.workspace }}/cursus-broker/contracts
         run: >-
           ./gradlew :cursus-client:test
-          --tests '*CursusEventStoreBrokerE2ETest'
-          --tests '*SdkWireV2E2ETest'
-          --tests '*BrokerSagaRuntimeE2ETest'
+          --tests '*E2E*'
       - name: Collect Broker logs
         if: always()
         working-directory: cursus-broker/test/e2e

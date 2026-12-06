@@ -3,6 +3,9 @@ package io.cursus.client.eventstore;
 import static org.assertj.core.api.Assertions.assertThat;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
+import io.cursus.client.exception.CursusException;
+import io.cursus.client.message.CursusMessage;
+import io.cursus.client.protocol.ProtocolEncoder;
 import io.cursus.client.protocol.WireProtocol;
 import java.io.InputStream;
 import java.io.OutputStream;
@@ -196,6 +199,65 @@ class CursusEventStoreTest {
         executor.shutdownNow();
       }
     }
+  }
+
+  @Test
+  void pinsReplayAndRejectsSnapshotReplacementOnAContinuation() throws Exception {
+    try (ServerSocket server = new ServerSocket(0);
+        CursusEventStore store =
+            new CursusEventStore("127.0.0.1:" + server.getLocalPort(), "orders", "producer-1")) {
+      ExecutorService executor = Executors.newSingleThreadExecutor();
+      try {
+        Future<Void> broker =
+            executor.submit(
+                () -> {
+                  try (Socket client = server.accept()) {
+                    client.setSoTimeout(5000);
+                    WireProtocol.Frame first = negotiateAndReadRequest(client);
+                    writeStreamPage(
+                        client,
+                        first,
+                        "{\"status\":\"OK\",\"stream_version\":3,\"has_more\":true,\"next_version\":3,"
+                            + "\"snapshot\":{\"version\":1,\"payload\":\"old\"},\"count\":1}",
+                        2);
+                    WireProtocol.Frame second = readRequest(client);
+                    String fields = new String(second.payload(), StandardCharsets.UTF_8);
+                    assertThat(fields).contains("from_version", "through_version");
+                    writeStreamPage(
+                        client,
+                        second,
+                        "{\"status\":\"OK\",\"stream_version\":3,\"snapshot\":{\"version\":5,\"payload\":\"new\"},\"count\":1}",
+                        6);
+                    return null;
+                  }
+                });
+        assertThatThrownBy(() -> store.readStream("order-1"))
+            .isInstanceOf(CursusException.class)
+            .hasMessageContaining("replay boundary changed");
+        broker.get(5, TimeUnit.SECONDS);
+      } finally {
+        executor.shutdownNow();
+      }
+    }
+  }
+
+  private static void writeStreamPage(
+      Socket socket, WireProtocol.Frame request, String envelope, long version) throws Exception {
+    writeResponse(
+        socket, request, WireProtocol.Status.OK, envelope.getBytes(StandardCharsets.UTF_8));
+    CursusMessage message =
+        CursusMessage.builder()
+            .producerId("p")
+            .key("order-1")
+            .payload("event")
+            .eventType("updated")
+            .metadata("")
+            .schemaVersion(1)
+            .aggregateVersion(version)
+            .build();
+    byte[] batch =
+        ProtocolEncoder.encodeBatchMessages("orders", 0, List.of(message), "1", false, 1);
+    writeResponse(socket, request, WireProtocol.Status.STREAM_END, batch);
   }
 
   private static WireProtocol.Frame negotiateAndReadRequest(Socket socket) throws Exception {

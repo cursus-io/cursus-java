@@ -21,7 +21,10 @@ class CursusEventStoreBrokerE2ETest {
     String topic = "java-request-serialization-" + System.currentTimeMillis();
     String key = "order-1";
     try (CursusEventStore store =
-        new CursusEventStore("127.0.0.1:10000", topic, "java-request-serialization-e2e")) {
+        new CursusEventStore(
+            System.getenv().getOrDefault("CURSUS_E2E_BROKER", "127.0.0.1:10000"),
+            topic,
+            "java-request-serialization-e2e")) {
       store.createTopic(1);
       AppendResult appended =
           store.append(

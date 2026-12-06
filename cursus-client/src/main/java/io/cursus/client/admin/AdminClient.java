@@ -10,7 +10,8 @@ import java.util.regex.Pattern;
 
 /** Dedicated, authenticated client for privileged topic mutations. */
 public final class AdminClient {
-  private static final Pattern TOPIC = Pattern.compile("[A-Za-z0-9._-]+");
+  private static final Pattern TOPIC = Pattern.compile("[A-Za-z0-9._=-]{1,249}");
+  private static final Pattern INSTANCE = Pattern.compile("[A-Za-z0-9_-]{16,64}");
   private static final Pattern TOKEN = Pattern.compile("[^\\s,=]+");
 
   public enum TopicCleanupPolicy {
@@ -114,13 +115,51 @@ public final class AdminClient {
       String partitioner,
       String authPolicy,
       List<String> readAcl,
-      List<String> writeAcl) {}
+      List<String> writeAcl,
+      String instanceId) {
+    public TopicDefinition(
+        String topic,
+        long revision,
+        long lifecycleEpoch,
+        int partitions,
+        int replicationFactor,
+        boolean idempotent,
+        boolean eventSourcing,
+        TopicCleanupPolicy cleanupPolicy,
+        int retentionHours,
+        long retentionBytes,
+        String partitioner,
+        String authPolicy,
+        List<String> readAcl,
+        List<String> writeAcl) {
+      this(
+          topic,
+          revision,
+          lifecycleEpoch,
+          partitions,
+          replicationFactor,
+          idempotent,
+          eventSourcing,
+          cleanupPolicy,
+          retentionHours,
+          retentionBytes,
+          partitioner,
+          authPolicy,
+          readAcl,
+          writeAcl,
+          "");
+    }
+  }
 
   public record DeleteTopicOptions(boolean ifExists) {}
 
   public record DeleteTopicResult(String topic, boolean deleted, boolean cleanupPending) {}
 
-  public record TruncateTopicOptions(long expectedRevision) {}
+  public record TruncateTopicOptions(long expectedRevision, String expectedInstance) {
+    public TruncateTopicOptions(long expectedRevision) {
+      this(expectedRevision, "");
+    }
+  }
 
   public record TruncateTopicResult(
       String topic,
@@ -129,7 +168,20 @@ public final class AdminClient {
       long lifecycleEpoch,
       long leo,
       long hwm,
-      boolean cleanupPending) {}
+      boolean cleanupPending,
+      String instanceId,
+      boolean replayed) {
+    public TruncateTopicResult(
+        String topic,
+        boolean truncated,
+        long revision,
+        long lifecycleEpoch,
+        long leo,
+        long hwm,
+        boolean cleanupPending) {
+      this(topic, truncated, revision, lifecycleEpoch, leo, hwm, cleanupPending, "", false);
+    }
+  }
 
   @FunctionalInterface
   public interface AdminTransport {
@@ -182,19 +234,46 @@ public final class AdminClient {
     if (options.expectedRevision() <= 0) {
       throw new IllegalArgumentException("expectedRevision must be positive");
     }
+    String instance = options.expectedInstance();
+    if (instance == null) instance = "";
+    boolean bound = !instance.isEmpty();
+    if (bound
+        && (!INSTANCE.matcher(instance).matches()
+            || options.expectedRevision() == Long.MAX_VALUE)) {
+      throw new IllegalArgumentException("invalid expected instance or revision");
+    }
     String command =
-        "TRUNCATE topic=" + topic(topic) + " expected_revision=" + options.expectedRevision();
+        (bound ? "TRUNCATE_INSTANCE" : "TRUNCATE")
+            + " topic="
+            + topic(topic)
+            + " expected_revision="
+            + options.expectedRevision();
+    if (bound) command += " expected_instance=" + instance;
     Map<String, String> fields =
         ProtocolDecoder.requireOk(
-            transport.send(command, "truncate topic", false), "truncate topic");
-    return new TruncateTopicResult(
-        required(fields, "topic"),
-        bool(fields, "truncated", null),
-        number(fields, "revision"),
-        number(fields, "lifecycle_epoch"),
-        number(fields, "leo"),
-        number(fields, "hwm"),
-        bool(fields, "cleanup_pending", false));
+            transport.send(command, "truncate topic", bound), "truncate topic");
+    TruncateTopicResult result =
+        new TruncateTopicResult(
+            required(fields, "topic"),
+            bool(fields, "truncated", null),
+            number(fields, "revision"),
+            number(fields, "lifecycle_epoch"),
+            number(fields, "leo"),
+            number(fields, "hwm"),
+            bool(fields, "cleanup_pending", false),
+            fields.getOrDefault("instance_id", ""),
+            bool(fields, "replayed", false));
+    if (bound
+        && (!topic.equals(result.topic())
+            || !instance.equals(result.instanceId())
+            || !result.truncated()
+            || result.revision() != options.expectedRevision() + 1
+            || result.lifecycleEpoch() < 2
+            || result.leo() != 0
+            || result.hwm() != 0)) {
+      throw new IllegalArgumentException("truncate receipt does not match the requested reset");
+    }
+    return result;
   }
 
   private TopicDefinition applyTopicPatch(String topic, TopicDefinitionPatch patch) {
@@ -240,7 +319,8 @@ public final class AdminClient {
         required(fields, "partitioner"),
         required(fields, "auth_policy"),
         splitAcl(fields.get("read_acl")),
-        splitAcl(fields.get("write_acl")));
+        splitAcl(fields.get("write_acl")),
+        fields.getOrDefault("instance_id", ""));
   }
 
   private static String topic(String value) {
