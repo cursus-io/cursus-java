@@ -2,6 +2,7 @@ package io.cursus.client.transaction;
 
 import io.cursus.client.exception.CursusBrokerException;
 import io.cursus.client.exception.CursusConnectionException;
+import io.cursus.client.exception.CursusProducerFencedException;
 import io.cursus.client.exception.CursusProtocolException;
 import io.cursus.client.protocol.BrokerCommandClient;
 import io.cursus.client.protocol.CommandBuilder;
@@ -253,12 +254,19 @@ public class TransactionalProducer implements AutoCloseable {
       client.sendTransaction(
           transactionalId, CommandBuilder.endTxn(transactionalId, producerId, epoch, commit));
     } catch (CursusBrokerException e) {
-      if (commit && "transaction_aborted".equalsIgnoreCase(e.getCode())) {
-        finishKnownDecision();
+      String code = e.getCode();
+      if (e instanceof CursusProducerFencedException
+          || "transaction_not_found".equalsIgnoreCase(code)
+          || (commit
+              && ("transaction_aborted".equalsIgnoreCase(code)
+                  || "offset_regression".equalsIgnoreCase(code)
+                  || ("transaction_commit_failed".equalsIgnoreCase(code)
+                      && "open".equalsIgnoreCase(e.getFields().get("state")))))) {
+        allowSessionRenewal();
       }
       throw e;
     }
-    finishKnownDecision();
+    allowSessionRenewal();
   }
 
   private void finishPendingDecision() {
@@ -266,11 +274,13 @@ public class TransactionalProducer implements AutoCloseable {
     try {
       endTransaction(pendingCommitDecision);
     } catch (CursusBrokerException e) {
-      if (pendingCommitDecision != null) throw e;
+      if (pendingCommitDecision != null || !"transaction_aborted".equalsIgnoreCase(e.getCode())) {
+        throw e;
+      }
     }
   }
 
-  private void finishKnownDecision() {
+  private void allowSessionRenewal() {
     pendingCommitDecision = null;
     needsReinitialization = true;
   }
