@@ -216,7 +216,9 @@ public final class WireProtocol {
     BOOTSTRAP_BEGIN(58),
     BOOTSTRAP_CHUNK(59),
     BOOTSTRAP_RELEASE(60),
-    TRUNCATE_INSTANCE(61);
+    TRUNCATE_INSTANCE(61),
+    REPLICATE_COMMIT_EVIDENCE(62),
+    PARTITION_LOCAL_READMIT(63);
 
     private final int value;
 
